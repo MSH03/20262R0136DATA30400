@@ -1,6 +1,6 @@
-# DATA304 local BM25 baseline
+# DATA304 review-to-product retrieval
 
-This is the first retrieval experiment for the Fall 2026 review-to-product project. It uses the official product catalog and processes the five reviews of each query locally. All model inputs come from the supplied data. Retrieval runs on CPU and makes zero external API calls.
+Both retrieval methods use the official product catalog and process all five reviews per query locally on CPU. Neither method sends data to an external API.
 
 ## Reproduce
 
@@ -10,9 +10,31 @@ This is the first retrieval experiment for the Fall 2026 review-to-product proje
 ```shell
 python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 python bm25.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+python tfidf.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
 ```
 
-## Retrieval and validation
+Run either Python command independently with `utils.py` in the same folder. Both scripts share data loading, seeding, tokenization, validation splits, ranking, evaluation and CSV export through `utils.py`. BM25 writes to `results/`. Weighted TF-IDF writes to `results/tfidf/`.
+
+## Experiments
+
+| Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
+|---|---:|---:|---:|
+| BM25 | 20.90% | 37.60% | 0.22701 |
+| TF-IDF over all fields | 40.30% | 63.25% | — |
+| TF-IDF with a separate title and store score | 44.75% | 67.90% | — |
+| TF-IDF with title, store and extra query IDF weight | 45.10% | 67.95% | — |
+
+The public BM25 score was recorded after the first submission. The other scores use the same 2,000 validation queries and all 50,000 candidates. We used this split to choose the TF-IDF settings.
+
+### Why score the title and store separately?
+
+For 1,890 of 2,000 queries, the average token count of BM25's top ten products exceeded the correct product's token count. For the 684 queries whose correct product had fewer than 150 tokens across all fields, BM25 found 44 correct products in the top ten. Weighted TF-IDF found 309. This suggested testing length normalization and giving short identifying fields their own score.
+
+Each product has two vectors, one for all fields and one for title and store. Both use the full catalog's document frequencies. For each term with positive count, we multiply `1 + log(count)` by `log((N + 1) / (df + 0.5))`. We normalize each vector to unit length. The query concatenates the five reviews and raises the IDF factor to `QUERY_IDF_POWER` before normalization. The final score is the full-text cosine similarity plus `TITLE_WEIGHT` times the title and store cosine similarity.
+
+The three TF-IDF rows use `(TITLE_WEIGHT, QUERY_IDF_POWER)` of `(0, 1)`, `(0.6, 1)` and `(0.6, 1.5)` respectively. The last pair is the default. Adding the separate title and store score gained 89 hits. Increasing the query IDF exponent gained 50 hits and lost 43, for a net increase of seven.
+
+### BM25 and common validation split
 
 - `build_index` counts words with Python's `Counter` and stores the matching product positions and BM25 scores for each word. `search` adds those scores for the distinct words in five reviews, sorts the products by total score, and returns the requested number of IDs.
 - Each catalog document concatenates the title, store, features, and description. The tokenizer decodes HTML entities, strips HTML tags, applies Unicode case folding, and splits on non-alphanumeric characters and underscores. There is no stemming or external stop-word list.
@@ -29,6 +51,6 @@ On the fixed validation split, the baseline retrieved 418 of 2,000 correct produ
 | `2022320030_final.csv` | Kaggle upload. Matches the column layout and test query order in the official dummy notebook. |
 | `split.csv` | One row per labeled query with its product ID and its training or validation assignment. |
 | `validation_predictions.csv` | Validation query IDs, gold product IDs, gold rank if it is in the top 50, and the ten predicted IDs. An empty rank means the gold product was outside the first 50. |
-| `metrics.json` | Validation counts and scores, settings, input hashes, and the hashes of the split and submission. |
+| `metrics.json` | Validation counts, scores and retrieval settings. BM25 also logs hashes of the inputs, split and submission. |
 
 Running the script again with the same release, environment, and student ID recreates the artifacts. Use a different output directory to compare two runs. The generated files contain IDs and aggregate metrics and omit all review text. For a Kaggle upload, set the team name to the assigned User ID from the course roster.
