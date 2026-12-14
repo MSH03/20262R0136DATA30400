@@ -38,7 +38,7 @@ def build_index(catalog):
     return vectorizer, idf, product_vectors.T.tocsr()
 
 
-def search(rows, index, item_ids, limit):
+def score_batches(rows, index):
     vectorizer, idf, products = index
 
     # 리뷰에 나온 희귀 단어에 가중치를 더 줌
@@ -50,7 +50,12 @@ def search(rows, index, item_ids, limit):
         queries = tfidf(counts, query_idf)
 
         # 리뷰와 상품에 공통으로 나온 단어의 가중치를 곱해서 합산
-        scores = (queries @ products).toarray()
+        yield start, (queries @ products).toarray()
+
+
+def search(rows, index, item_ids, limit):
+    for start, scores in score_batches(rows, index):
+        batch = rows[start:start + BATCH_SIZE]
         for row, row_scores in zip(batch, scores):
             yield row, utils.top_items(row_scores, item_ids, limit)
 

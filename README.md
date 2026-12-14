@@ -1,6 +1,6 @@
 # DATA304 review-to-product retrieval
 
-Each method ranks all 50,000 official products for a group of five reviews. BM25 and TF-IDF use the CPU. Dense retrieval uses a local copy of E5 on the GPU. All review processing runs on the machine executing the scripts.
+Each method ranks all 50,000 official products for a group of five reviews. BM25 and TF-IDF use the CPU. Dense retrieval uses a local copy of E5 on the GPU. The hybrid method combines the two similarity scores. All review processing runs on the machine executing the scripts.
 
 ## Reproduce
 
@@ -28,7 +28,22 @@ python dense.py --data-dir ./project_release --output-dir ./results --student-id
 
 The script downloads [intfloat/e5-base](https://huggingface.co/intfloat/e5-base/tree/b533fe4636f4a2507c08ddab40644d20b0006d6a) at a fixed revision. Section 5.1 of the [E5 paper](https://arxiv.org/pdf/2212.03533) lists MS MARCO passage ranking, Natural Questions and NLI as the supervised fine-tuning datasets. We use the released weights without further training.
 
-All scripts share the data loader, random seed, validation split, evaluation and CSV writer in `utils.py`. BM25 writes to `results/`, weighted TF-IDF to `results/tfidf/` and E5 to `results/dense/`. Reuse vectors only for the same release, split, ordering and E5 settings. GPU type and library versions can affect near ties.
+### Hybrid retrieval
+
+For a complete run from the repository root, use the GPU environment above with SciPy and scikit-learn installed. The script regenerates all three intermediate vector files from the release and model, then uses them for hybrid ranking.
+
+```shell
+python -m pip install scipy==1.17.1 scikit-learn==1.8.0
+bash run_hybrid.sh --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+If `dense.py` has already finished on the same data, run only the second command. This is how we reused GPU outputs in the CPU environment described above.
+
+```shell
+python hybrid.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+All scripts share the data loader, random seed, validation split, evaluation and CSV writer in `utils.py`. BM25 writes to `results/`, weighted TF-IDF to `results/tfidf/`, E5 to `results/dense/` and the combination to `results/hybrid/`. Reuse vectors only for the same release, split, ordering and E5 settings. GPU type and library versions can affect near ties.
 
 ## Experiments
 
@@ -42,8 +57,15 @@ All scripts share the data loader, random seed, validation split, evaluation and
 | E5, concatenate reviews once | 40.65% | 64.30% | — |
 | E5, original and reversed review order | 43.10% | 65.65% | — |
 | E5, five cyclic review orders | 43.40% | 65.65% | 0.44949 |
+| TF-IDF and E5 with equal weights | 53.75% | 77.15% | **0.56601** |
 
-Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings and review order. A dash means no public score has been recorded.
+Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
+
+### Do the two signals help each other?
+
+Among the 2,000 validation queries, TF-IDF and E5 both retrieved 598 correct products in the top ten. TF-IDF alone found another 304 and E5 alone found another 270. This motivated combining word matches with semantic similarity.
+
+For each query and each method we subtract the mean score over the catalog and divide by the largest centered score. We then use a weighted average of the two normalized scores for every product. E5 weights of 0, 0.25, 0.5, 0.75 and 1 gave Recall@10 of 45.10%, 50.10%, 53.75%, 51.45% and 43.40%. Equal weighting retrieved 1,075 correct products, 173 more than weighted TF-IDF.
 
 ### Why score the title and store separately?
 
