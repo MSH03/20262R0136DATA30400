@@ -1,11 +1,15 @@
 # DATA304 review-to-product retrieval
 
-Both retrieval methods use the official product catalog and process all five reviews per query locally on CPU. Neither method sends data to an external API.
+Each method ranks all 50,000 official products for a group of five reviews. BM25 and TF-IDF use the CPU. Dense retrieval uses a local copy of E5 on the GPU. All review processing runs on the machine executing the scripts.
 
 ## Reproduce
 
 1. Download the [official release archive](https://drive.google.com/file/d/1vtGQnMpvHH_mGBs_fZvIOKK5yrLA5K0Q/view?usp=sharing) and extract it. The data directory passed below must directly contain `catalog.json`, `train_gold.json`, and `test_queries.json`.
-2. Create a clean Python environment. This run used CPython 3.14.2 on Windows and the CPU build of PyTorch 2.15.0. From the directory containing this README, run the following commands, adjusting the data path and student ID as needed.
+2. Keep `utils.py` next to the retrieval script. Run the command for the method you want to reproduce, adjusting the data path and student ID as needed.
+
+### BM25 and TF-IDF
+
+The CPU runs used CPython 3.14.2 on Windows with PyTorch 2.15.0 in a clean environment.
 
 ```shell
 python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
@@ -13,7 +17,18 @@ python bm25.py --data-dir ./project_release --output-dir ./results --student-id 
 python tfidf.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
 ```
 
-Run either Python command independently with `utils.py` in the same folder. Both scripts share data loading, seeding, tokenization, validation splits, ranking, evaluation and CSV export through `utils.py`. BM25 writes to `results/`. Weighted TF-IDF writes to `results/tfidf/`.
+### Dense retrieval
+
+The measured run used Windows, Python 3.12.16, PyTorch 2.9.1+rocm7.2.1, NumPy 2.5.4 and a Radeon RX 9070 XT. On SageMaker, use the GPU build of PyTorch in `conda_pytorch`. Install the encoder packages in the GPU environment. Keep its existing PyTorch installation.
+
+```shell
+python -m pip install transformers==4.49.0 tokenizers==0.21.4 huggingface-hub==0.36.0
+python dense.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+The script downloads [intfloat/e5-base](https://huggingface.co/intfloat/e5-base/tree/b533fe4636f4a2507c08ddab40644d20b0006d6a) at a fixed revision. Section 5.1 of the [E5 paper](https://arxiv.org/pdf/2212.03533) lists MS MARCO passage ranking, Natural Questions and NLI as the supervised fine-tuning datasets. We use the released weights without further training.
+
+All scripts share the data loader, random seed, validation split, evaluation and CSV writer in `utils.py`. BM25 writes to `results/`, weighted TF-IDF to `results/tfidf/` and E5 to `results/dense/`. Reuse vectors only for the same release, split, ordering and E5 settings. GPU type and library versions can affect near ties.
 
 ## Experiments
 
@@ -22,9 +37,13 @@ Run either Python command independently with `utils.py` in the same folder. Both
 | BM25 | 20.90% | 37.60% | 0.22701 |
 | TF-IDF over all fields | 40.30% | 63.25% | — |
 | TF-IDF with a separate title and store score | 44.75% | 67.90% | — |
-| TF-IDF with title, store and extra query IDF weight | 45.10% | 67.95% | — |
+| TF-IDF with title, store and extra query IDF weight | 45.10% | 67.95% | 0.48051 |
+| E5, average of five individual review vectors | 33.85% | 58.05% | — |
+| E5, concatenate reviews once | 40.65% | 64.30% | — |
+| E5, original and reversed review order | 43.10% | 65.65% | — |
+| E5, five cyclic review orders | 43.40% | 65.65% | 0.44949 |
 
-The public BM25 score was recorded after the first submission. The other scores use the same 2,000 validation queries and all 50,000 candidates. We used this split to choose the TF-IDF settings.
+Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings and review order. A dash means no public score has been recorded.
 
 ### Why score the title and store separately?
 
@@ -33,6 +52,14 @@ For 1,890 of 2,000 queries, the average token count of BM25's top ten products e
 Each product has two vectors, one for all fields and one for title and store. Both use the full catalog's document frequencies. For each term with positive count, we multiply `1 + log(count)` by `log((N + 1) / (df + 0.5))`. We normalize each vector to unit length. The query concatenates the five reviews and raises the IDF factor to `QUERY_IDF_POWER` before normalization. The final score is the full-text cosine similarity plus `TITLE_WEIGHT` times the title and store cosine similarity.
 
 The three TF-IDF rows use `(TITLE_WEIGHT, QUERY_IDF_POWER)` of `(0, 1)`, `(0.6, 1)` and `(0.6, 1.5)` respectively. The last pair is the default. Adding the separate title and store score gained 89 hits. Increasing the query IDF exponent gained 50 hits and lost 43, for a net increase of seven.
+
+### Does review order matter for E5?
+
+The [E5 retrieval format](https://huggingface.co/intfloat/e5-base) uses `query: ` for a query and `passage: ` for the combined title, store, features and description of a product. We cap each input at 512 tokens. This truncates 5,363 products and 629 of the 2,000 validation queries when we concatenate reviews in their original order.
+
+Encoding reviews individually only truncated 148 of the 10,000 reviews. This helped on the 629 long queries (274 hits compared with 258 for concatenation), but hurt on the remaining 1,371 queries (403 hits compared with 555). We kept the reviews together and varied which review came first. Original and reverse order gave 862 hits. Five cyclic orders gave 868. The small difference of six hits on the validation split may not carry over to the test set.
+
+For each group ABCDE, `encode_queries` embeds ABCDE, BCDEA, CDEAB, DEABC and EABCD. Each letter represents a complete review. We take the mean of the final hidden states over non-padding tokens for each sequence and normalize to unit length. Then we average the five sequence vectors and normalize again. The encoder uses a batch size of 64 and BF16 on supported GPUs. Pooling and similarity scores use FP32. We rank all products by the dot product of unit vectors and break ties by ascending product ID.
 
 ### BM25 and common validation split
 
@@ -46,11 +73,12 @@ On the fixed validation split, the baseline retrieved 418 of 2,000 correct produ
 
 ## Output files
 
-| File in `results/` | Contents |
+| File in each method's output folder | Contents |
 |---|---|
 | `2022320030_final.csv` | Kaggle upload. Matches the column layout and test query order in the official dummy notebook. |
 | `split.csv` | One row per labeled query with its product ID and its training or validation assignment. |
 | `validation_predictions.csv` | Validation query IDs, gold product IDs, gold rank if it is in the top 50, and the ten predicted IDs. An empty rank means the gold product was outside the first 50. |
 | `metrics.json` | Validation counts, scores and retrieval settings. BM25 also logs hashes of the inputs, split and submission. |
+| `products.npy`, `validation.npy`, `test.npy` | E5 vectors for later experiments. Products follow ascending item ID order. Queries follow the validation and test CSVs. |
 
-Running the script again with the same release, environment, and student ID recreates the artifacts. Use a different output directory to compare two runs. The generated files contain IDs and aggregate metrics and omit all review text. For a Kaggle upload, set the team name to the assigned User ID from the course roster.
+Use a different output directory to compare two runs. Upload only the selected method's `2022320030_final.csv` to Kaggle and set the team name to the assigned User ID from the course roster.
