@@ -138,6 +138,22 @@ python bipartite.py --data-dir ./project_release --output-dir ./results --studen
 
 The resulting `results/bipartite/2022320030_final.csv` has SHA-256 `57a1128d682f8ca70b1d17502057caa9ab2a0457f83baf30e660d0d186b3f5db` with the saved arrays.
 
+### Selecting evidence for the top 20
+
+To train from the release, use the GPU environment above and a new output folder. The graph and evidence predictions are saved separately in `bipartite/` and `evidence/`.
+
+```shell
+bash run_evidence.sh ./project_release ./results_evidence 2022320030
+```
+
+To reuse the category and MaxSim pipeline, run only the last stage. This stage needs the original LTR and MiniLM checkpoints, the candidate arrays and the saved scores and vectors used by `bipartite.py`.
+
+```shell
+python evidence.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+The measured run used the saved arrays, the local Radeon GPU with PyTorch 2.9.1+rocm7.2.1 and Transformers 4.49.0 for encoding and training, and NumPy 2.4.0 for the final ranking. The CSV in `results/evidence/` has SHA-256 `ad44d5404476ae8b634b52b85e8af94ee08819b8a213638ff7e97fc92da94bd0`. Retraining can change near ties.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -165,11 +181,12 @@ The resulting `results/bipartite/2022320030_final.csv` has SHA-256 `57a1128d682f
 | 85% previous blend and 15% trained MaxSim | 71.25% | 89.50% | — |
 | E5 with category supervision, dense retrieval alone | 68.30% | 87.30% | — |
 | Category supervision replacing the hard-negative encoder at its original weight | 70.25% | 89.80% | — |
-| Trained MaxSim with the category encoder at its selected weight | 71.65% | 89.80% | **0.72454** |
+| Trained MaxSim with the category encoder at its selected weight | 71.65% | 89.80% | 0.72454 |
 | Category and MaxSim blend with 5% independent MLP | 71.55% | 89.75% | — |
 | Category and MaxSim blend with 5% store GCN | 71.65% | 89.75% | — |
 | Category and MaxSim blend with 5% store attention | 71.30% | 89.80% | — |
-| Query–product graph using the unlabeled test queries as a reference | **73.60%** | **90.40%** | — |
+| Query–product graph using the unlabeled test queries as a reference | 73.60% | 90.40% | **0.74297** |
+| Top 20 with field matching and selected passages | **74.25%** | 90.40% | — |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -270,7 +287,29 @@ The project permits using the provided test reviews (page 5). The test graph use
 
 With the last reference, reverse weights of 0, 0.25, 0.5, 0.75 and 1 gave 1,433, 1,460, 1,472, 1,456 and 1,421 top-ten hits. At weight 0.5, temperatures of 0.10, 0.15, 0.20 and 0.30 gave 1,464, 1,472, 1,466 and 1,444 hits. We selected the settings on this same validation split.
 
-The selected ranking recovered 67 correct products and lost 28. The median weighted degree of the correct product was 0.57 for the gains and 2.34 for the losses. This suggests that the correction can also suppress a genuinely relevant product when it matches many queries. All 121 products missed by the original top 100 remain out of reach.
+The selected ranking recovered 67 correct products and lost 28. The median weighted degree of the correct product was 0.57 for the gains and 2.34 for the losses. This suggests that the correction can also suppress a genuinely relevant product when it matches many queries. All 121 products missed by the original top 100 remain out of reach. Public Kaggle Recall@10 rose from 0.72454 to 0.74297, a gain of 1.843 percentage points.
+
+### Does choosing what to read help at a fixed input length?
+
+Lecture 16 discusses compact representations and selecting evidence for a query (PDF pages 28–39 and 43–49). We adapted these ideas using our local E5 and MiniLM checkpoints. We made no external LLM calls. The original MiniLM limits cut off 6,060 of the 10,000 validation reviews and 40,092 of the 50,000 catalog entries.
+
+1. **Field matching.** We encoded three fields per product with the original fine-tuned E5 model. The fields were title with store, features, and description. For each candidate we kept the highest cosine similarity across available fields, once with the whole review group and once per review. We added the group score and the mean of the five individual scores, then scaled the result to [0, 1] within the 100 candidates.
+2. **Passage selection.** We scored tokens shared by the review group and the candidate with squared catalog IDF. We selected the highest-scoring contiguous window of up to 48 tokens in each review. On the product side we retained the first 48 tokens and selected up to 93 more from the remaining text. This changed the input for 38,170 of 40,000 validation pairs while keeping each pair's token count fixed.
+3. **Additional training.** We continued from the MiniLM checkpoint for one epoch on the 18,000 training queries. Each query had one positive and three randomly sampled errors from the original 20 hard negatives. We used cross-entropy, AdamW, batches of 16, a peak learning rate of 0.00001 and 6% warmup. Mean loss was 0.9976.
+
+The original graph ranking placed 1,621 correct items in its top 20. MiniLM alone within those same 20 candidates found 1,168 at rank 10 or better using prefixes, 1,255 using selected passages, and 1,295 after the additional training. All three counts use the full 2,000-query denominator.
+
+For the final blend we fixed the graph penalty and reranked only the top 20. Let `G` be the graph score, `B` its pre-correction blend, `F` the field score and `R` the range of the original MiniLM logits across the 100 candidates. The new score is `G + 0.10 * (F - B) + 0.50 * 0.85 * 0.25 * (new_logit - old_logit) / R`. The last two fixed factors reflect MiniLM's share of the original blend.
+
+| Change to graph ranking | Hits at 10 | Recall@10 |
+|---|---:|---:|
+| None | 1,472 | 73.60% |
+| Field matching only | 1,474 | 73.70% |
+| Selected passages without extra training | 1,468 | 73.40% |
+| Selected passages with extra training | 1,474 | 73.70% |
+| Field matching and trained passage model | 1,485 | 74.25% |
+
+With the passage share fixed at 0.50, field weights of 0, 0.05, 0.10, 0.15 and 0.20 gave 1,474, 1,479, 1,485, 1,476 and 1,480 hits. With the field weight fixed at 0.10, passage shares of 0, 0.25, 0.50, 0.75 and 1 gave 1,474, 1,477, 1,485, 1,478 and 1,475. The chosen combination gained 42 hits and lost 29. This small net gain comes from the split used for tuning. Recall@50 cannot change when only the first 20 items move.
 
 ### Do the two signals help each other?
 
