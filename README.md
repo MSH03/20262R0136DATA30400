@@ -122,6 +122,22 @@ The first command trains a separate query encoder and writes its vectors and a c
 
 For the learned store models, run `python graph.py --data-dir ./project_release --output-dir ./results --student-id 2022320030` after the category experiment. The script trains three small CPU models and saves their validation predictions and hit counts in `results/graph/`. The measured CPU run used Python 3.14.2, PyTorch 2.15.0 and NumPy 2.4.0 with four PyTorch threads. Keep the encoder packages installed for the shared scoring code. To reproduce both store comparisons from scratch, use `bash run_graph.sh ./project_release ./results_graph 2022320030`.
 
+### Query–product graph
+
+For a full run with the GPU environment described above, use a fresh output directory. The store models are independent comparisons and are skipped here.
+
+```shell
+bash run_bipartite.sh ./project_release ./results_bipartite 2022320030
+```
+
+The original submission is in `results_bipartite/late_category/` and the new candidate is in `results_bipartite/bipartite/`. For the measured run we reused the category experiment's arrays in `results/` and executed only the last step on the CPU.
+
+```shell
+python bipartite.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+The resulting `results/bipartite/2022320030_final.csv` has SHA-256 `57a1128d682f8ca70b1d17502057caa9ab2a0457f83baf30e660d0d186b3f5db` with the saved arrays.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -153,6 +169,7 @@ For the learned store models, run `python graph.py --data-dir ./project_release 
 | Category and MaxSim blend with 5% independent MLP | 71.55% | 89.75% | — |
 | Category and MaxSim blend with 5% store GCN | 71.65% | 89.75% | — |
 | Category and MaxSim blend with 5% store attention | 71.30% | 89.80% | — |
+| Query–product graph using the unlabeled test queries as a reference | **73.60%** | **90.40%** | — |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -235,6 +252,25 @@ Each product has 25 query-dependent features. We compare the five reviews to the
 | Graph attention | 1,016 | 1,426 | 1,430 |
 
 All variants rerank the same 100 candidates. Only 805 of the 1,879 retrieved correct products had another candidate from the same named store. The 5% GCN blend gained 14 hits and lost 14. A store can identify a family of products while leaving several similar variants hard to distinguish. The change from 21 nodes in training to 100 at evaluation also changes the neighborhood sizes. We retained the previous ranking for the next experiment.
+
+### Does a product match this query more closely than other queries?
+
+Lecture 15 (slides 9–11) connects two kinds of nodes in a pin–board graph. We adapted that idea by connecting each review group to its 100 candidate products. A high score can be less distinctive if the same product also scores well for many other groups. We used a weighted degree correction to measure this effect. It has no additional trainable parameters.
+
+For a query `q` and product `p`, let `s(q,p)` be the category and MaxSim blend. The edge weight is `exp((s(q,p) - 1) / T)`. Sum the incident weights to get the product degree `D(p)`. Normalizing the edge by this degree gives the reverse probability of a query given a product. Combining the original score with the reverse log probability on the same scale gives `s(q,p) - a * T * log(D(p))`, up to a constant shared by all candidates. We used `T = 0.15` and `a = 0.5`. A product can still appear in many predictions.
+
+The project permits using the provided test reviews (page 5). The test graph uses only the 19,858 unlabeled test queries and their scores. Each validation query is added independently to that fixed graph. We include its own edge weight once, just as for a test query. Validation labels are used only for evaluation. This is a transductive experiment, so the query pool matters.
+
+| Reference at validation time | Hits at 10 | Hits at 50 |
+|---|---:|---:|
+| Original ranking | 1,433 | 1,796 |
+| 2,000 validation queries only | 1,451 | 1,797 |
+| All validation and test queries together | 1,470 | 1,807 |
+| Test queries plus the current validation query | 1,472 | 1,808 |
+
+With the last reference, reverse weights of 0, 0.25, 0.5, 0.75 and 1 gave 1,433, 1,460, 1,472, 1,456 and 1,421 top-ten hits. At weight 0.5, temperatures of 0.10, 0.15, 0.20 and 0.30 gave 1,464, 1,472, 1,466 and 1,444 hits. We selected the settings on this same validation split.
+
+The selected ranking recovered 67 correct products and lost 28. The median weighted degree of the correct product was 0.57 for the gains and 2.34 for the losses. This suggests that the correction can also suppress a genuinely relevant product when it matches many queries. All 121 products missed by the original top 100 remain out of reach.
 
 ### Do the two signals help each other?
 
