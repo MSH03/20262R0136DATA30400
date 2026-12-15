@@ -154,6 +154,43 @@ python evidence.py --data-dir ./project_release --output-dir ./results --student
 
 The measured run used the saved arrays, the local Radeon GPU with PyTorch 2.9.1+rocm7.2.1 and Transformers 4.49.0 for encoding and training, and NumPy 2.4.0 for the final ranking. The CSV in `results/evidence/` has SHA-256 `ad44d5404476ae8b634b52b85e8af94ee08819b8a213638ff7e97fc92da94bd0`. Retraining can change near ties.
 
+### Wider retrieval and BGE inputs
+
+With the existing `ltr`, `hard` and `aspect` checkpoints, the original product vectors and the corresponding validation and test vectors, run the following command from the repository root. It builds candidates and model inputs, checks two forward passes and stops. It uses the same encoder packages as the dense runs.
+
+```shell
+bash run_wide.sh ./project_release ./results 2022320030
+```
+
+For a fresh directory, add `--from-release` as the fourth argument. This **retrains the earlier models** before preparing the BGE inputs. Use a new directory to preserve existing checkpoints. The measured run reused the earlier checkpoints. We encoded the training queries on the local Radeon GPU and computed candidate scores with NumPy 2.4.0 on the CPU.
+
+We chose [BAAI/bge-reranker-large](https://huggingface.co/BAAI/bge-reranker-large/tree/55611d7bca2a7133960a6d3b71e083071bbfc312) as a larger cross-encoder. The [training data card](https://huggingface.co/datasets/Shitao/bge-reranker-data) covers both large and base. The [authors’ dataset list](https://github.com/FlagOpen/FlagEmbedding/blob/master/research/reranker/README.md#fine-tune) includes MS MARCO, Natural Questions, HotpotQA, NLI and multilingual sources. It lists no Amazon product fine-tuning dataset. We downloaded the released weights and tokenizer only. The project inputs all come from the course release.
+
+`wide.py` writes the candidates, scores, split and coverage counts in `results/wide/`. `bge_data.py` prepares the training groups and token IDs. Treat the token files as private course data. To run on another machine, copy `bge.py`, `combine.py`, `utils.py` and the following files under `results/wide/` with their relative paths intact.
+
+- Training uses `products.npz`, `train_tokens.npz` and `pairs.npy`.
+- Validation adds `ids.json`, `validation_tokens.npz` and `validation.npz`.
+
+The default `python bge.py` only checks the inputs. Training needs a new model directory. We used SageMaker's NVIDIA L4 with Python 3.10.20, PyTorch 2.10.0+cu128 and Transformers 4.49.0. Use `--negatives 15` for the comparison model initialized from the same released weights.
+
+```shell
+python bge.py --stage train --negatives 7
+python bge.py --stage validate --negatives 7 --top-k 150
+python bge.py --stage validate --negatives 7 --top-k 300
+```
+
+The first validation run scores prefixes of 50, 100 and 150. The next run reuses those logits and scores ranks 151–300. The model and results are saved separately in `results/bge7/` or `results/bge15/`.
+
+Use the following commands to compare rank fusion on the validation split. They need the earlier evidence run, both wide candidate files, and the corresponding BGE validation logits. Each output folder contains a comparison table and query-level validation predictions.
+
+```shell
+python bge_fusion.py --output-dir ./results --models 7
+python bge_fusion.py --output-dir ./results --models 15
+python bge_fusion.py --output-dir ./results --models 7 15
+```
+
+To reproduce the entire validation experiment from the course release, use `bash run_bge.sh ./project_release ./results_bge 2022320030` in a fresh output directory. This trains the earlier models and both BGE models. The rank fusion step evaluates validation only.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -185,8 +222,11 @@ The measured run used the saved arrays, the local Radeon GPU with PyTorch 2.9.1+
 | Category and MaxSim blend with 5% independent MLP | 71.55% | 89.75% | — |
 | Category and MaxSim blend with 5% store GCN | 71.65% | 89.75% | — |
 | Category and MaxSim blend with 5% store attention | 71.30% | 89.80% | — |
-| Query–product graph using the unlabeled test queries as a reference | 73.60% | 90.40% | **0.74297** |
-| Top 20 with field matching and selected passages | **74.25%** | 90.40% | — |
+| Query–product graph using the unlabeled test queries as a reference | 73.60% | 90.40% | 0.74297 |
+| Top 20 with field matching and selected passages | 74.25% | 90.40% | **0.74710** |
+| Four retrieval scores within the new top 300 | 69.75% | 88.30% | — |
+| Retrieval and BGE with 15 negatives, equal weights on 300 products | 73.65% | 90.90% | — |
+| Evidence ranking fused with the graph and BGE with 15 negatives | **75.75%** | 91.70% | — |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -310,6 +350,67 @@ For the final blend we fixed the graph penalty and reranked only the top 20. Let
 | Field matching and trained passage model | 1,485 | 74.25% |
 
 With the passage share fixed at 0.50, field weights of 0, 0.05, 0.10, 0.15 and 0.20 gave 1,474, 1,479, 1,485, 1,476 and 1,480 hits. With the field weight fixed at 0.10, passage shares of 0, 0.25, 0.50, 0.75 and 1 gave 1,474, 1,477, 1,485, 1,478 and 1,475. The chosen combination gained 42 hits and lost 29. This small net gain comes from the split used for tuning. Recall@50 cannot change when only the first 20 items move.
+
+Public Kaggle Recall@10 increased from 0.74297 to 0.74710 (+0.413 percentage points). The final stage could not promote the 258 validation targets ranked 21–100 by the graph. Another 121 were already missing from the first 100 candidates.
+
+### How many correct products survive a wider first stage?
+
+The previous top 100 missed 121 targets, so even a perfect reranker on that list would reach at most 93.95% validation Recall@10. We retrieved 300 products per query using 25% TF-IDF and 75% category E5. We then sorted those same products by the mean of TF-IDF, the original fine-tuned E5, category E5 and hard-negative E5. Each signal uses the same full-catalog normalization as the hybrid method. The first 150 are a prefix of the 300.
+
+| Validation ordering | Hits at 100 | Hits at 150 | Hits at 300 |
+|---|---:|---:|---:|
+| Original fine-tuned E5 and TF-IDF | 1,879 | 1,913 | 1,964 |
+| Category E5 and TF-IDF | 1,892 | 1,924 | 1,971 |
+| Four scores inside the category pool | 1,894 | 1,925 | 1,971 |
+
+At 150 the new list retained all 1,879 original hits and added 46. Extending the original ranking to 150 added 34. The two sets of additional hits shared 26 targets. At the same cutoff of 150 the new list gained 20 and lost eight, a net gain of 12 over the original ranking. It gained just one hit overall compared with the category ranking at 150.
+
+Expanding the new list to 300 recovers another 46 at twice the pair count. For 1,900 top-ten hits, the reranker can afford to miss only 25 of the retrieved targets at 150, or 71 at 300. These are coverage limits. Before reranking, the four-score method achieved 69.75% Recall@10 and 88.30% Recall@50.
+
+For the next comparison, we mined 300 wrong products for each of the 18,000 training groups, removing only that group's known positive. We used one review order for mining and the saved five-order query vectors for validation and test. We kept the highest-ranked error and sampled three errors at ranks 2–20, two at 21–100 and one at 101–300. The 15-negative version adds four, two and two from those bands. Both versions place the correct product first. Each input uses up to 48 tokens per review, 136 product tokens and eight special tokens, at most 384 in total.
+
+We trained for one epoch using cross-entropy over each group, frozen input embeddings, AdamW at 0.00001, 6% warmup and eight queries per update. We compared BGE alone and a 50% blend with retrieval after rescaling each score to [0, 1] within each candidate set. This comparison precedes any graph correction.
+
+### Does doubling the number of scored pairs help?
+
+Both runs started from the same released weights and made 2,250 updates on the same 18,000 queries in the same order. With seven negatives the model scored 144,000 pairs in training. With fifteen it scored 288,000. The final batch finished after 4,946 and 9,468 seconds respectively on the L4. Both models saw each training query once, so the experiment leaves the effect of a second epoch open.
+
+| Candidates | BGE, 7 negatives | BGE, 15 negatives | 50% blend, 7 negatives | 50% blend, 15 negatives |
+|---:|---:|---:|---:|---:|
+| 50 | 1,337 (66.85%) | 1,339 (66.95%) | 1,463 (73.15%) | 1,458 (72.90%) |
+| 100 | 1,301 (65.05%) | 1,315 (65.75%) | 1,467 (73.35%) | 1,471 (73.55%) |
+| 150 | 1,282 (64.10%) | 1,301 (65.05%) | 1,468 (73.40%) | 1,472 (73.60%) |
+| 300 | 1,268 (63.40%) | 1,278 (63.90%) | 1,470 (73.50%) | 1,473 (73.65%) |
+
+Each cell reports hits at ten and Recall@10 on all 2,000 validation queries. At 150 candidates the additional negatives helped BGE alone on 86 queries and hurt it on 67. After blending, the gains and losses narrowed to 33 and 29. The net gain was four hits, or 0.20 percentage points.
+
+### Do BGE and the earlier evidence model recover different products?
+
+With seven negatives, the 150-candidate blend found 60 targets that the earlier evidence model missed and lost 77 that it had found. We therefore tested whether combining the two rankings could retain more of the gains. We kept the original evidence ranking of 100 products and built a separate BGE ranking. Reciprocal rank fusion adds `1 / (c + rank)` for each list that contains a product. Ranks start at one. We first compared constants of 10 and 60, then tested 1 to give more weight to the highest ranks. Ties follow the earlier list, then the new list.
+
+For the new list we also tested the query–product graph correction. We recomputed the degrees for each candidate count using the four retrieval signals on the unlabeled test queries and the current validation query's own edge. This avoids scoring the full test set with BGE during model selection. Applying the penalty before averaging retrieval with BGE halves its contribution. Applying it after averaging uses the entire penalty. The original evidence graph stayed fixed because its candidates never changed.
+
+We compared four candidate counts, three graph settings and three fusion constants for each of the following BGE choices. For the two-model comparison we rescaled each model's scores separately and took their mean. Below is the best validation Recall@10 for each choice. All three used 300 candidates and applied the graph penalty after blending.
+
+| BGE training negatives | Fusion constant | Hits at 10 | Recall@10 | Recall@50 | Gains / losses vs. evidence |
+|---|---:|---:|---:|---:|---:|
+| 7 | 60 | 1,508 | 75.40% | 90.75% | 47 / 24 |
+| 15 | 1 | 1,515 | 75.75% | 91.70% | 53 / 23 |
+| Mean of both | 60 | 1,513 | 75.65% | 91.05% | 50 / 22 |
+
+Holding the constant at 1 with the same graph and 300 candidates gave 1,502, 1,515 and 1,508 hits respectively. For the 15-negative model at this setting, scoring 50, 100, 150 and 300 candidates gave 1,488, 1,501, 1,507 and 1,515 hits. Going from 150 to 300 added 300,000 pairs and took another 2,219 seconds on the L4 for eight additional hits. We used the same 2,000 queries to select and evaluate settings. Small differences may change on held-out data. These experiments have no Kaggle score yet.
+
+### Why did the larger reranker yield a smaller gain in the complete system?
+
+The two top-100 lists shared 87.2 candidates per query on average. On these identical subsets, the earlier MiniLM ranked 994 targets in the first ten. BGE ranked 1,311 there with seven negatives and 1,322 with fifteen. All counts use the full 2,000 queries. The correct product was in 1,868 intersections. The models also differ in training groups, input formatting and optimization, so this comparison cannot isolate the effect of model size.
+
+The wider pool recovered 92 targets missing from the original top 100. With seven negatives, BGE alone ranked 13 of these in the top ten. The 50% retrieval blend ranked one there, and applying the graph correction to the blend raised that count to six. At `c = 60`, the tenth fused score exceeded `1 / 61` on every query. A product appearing in only one list could never reach that threshold, even at rank one. All 47 gains over the evidence model came from reordering products already in the original 100, while 24 previous hits were lost.
+
+With the same 300 candidates and graph settings, reducing `c` to 1 recovered three of the 92. Total hits fell from 1,508 to 1,502. The ability to promote new products came at the cost of displacing other correct products. These settings were explored on the same split.
+
+The best 15-negative run recovered two of those 92 in its final ten. BGE alone found eleven, the equal blend found one and the graph-corrected blend found eight. Combining rankings kept 51 of the 53 gains within the original 100. This suggests that the fusion rule can suppress strong matches found by only one model.
+
+The best validation ranking missed 485 targets. Of these, 319 ranked 11–50, 137 were retrieved in the 300 but fell outside the final 50, and 29 were missing from the candidate pool. Even perfect ordering of the final 50 could reach only 1,834 hits (91.70%). Reaching 1,900 would require at least 66 additional hits from outside those 50. The final test ranking is still unmeasured for this configuration.
 
 ### Do the two signals help each other?
 
