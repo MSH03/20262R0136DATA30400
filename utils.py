@@ -88,6 +88,13 @@ def top_items(scores, item_ids, limit):
     return [item_ids[i] for i in ranking[:limit]]
 
 
+def rank_candidates(rows, candidates, total, item_ids, limit):
+    for row, items, values in zip(rows, candidates, total):
+        order = np.argsort(-values, kind="stable")
+        top = items[order[:limit]]
+        yield row, [item_ids[i] for i in top]
+
+
 def evaluate(predictions, path):
     total = 0
     hits10 = 0
@@ -121,3 +128,11 @@ def write_submission(predictions, path):
         writer.writerow(["query_id", *RANK_COLUMNS])
         for row, ranked in predictions:
             writer.writerow([row["query_id"], *ranked])
+
+
+def save_validation(predictions, output, **settings):
+    metrics = evaluate(predictions, output / "validation_predictions.csv")
+    metrics.update(settings)
+    text = json.dumps(metrics, indent=2)
+    (output / "metrics.json").write_text(text, encoding="utf-8")
+    print(metrics, flush=True)
