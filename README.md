@@ -63,6 +63,28 @@ bash run_ltr.sh ./project_release ./results 2022320030
 
 Each epoch saves the current encoder to `results/ltr/checkpoint/`. Training starts from the public E5 weights. The third epoch produces the vectors for both `results/ltr/dense/` and `results/ltr/hybrid/`. Earlier baselines stay in their original folders.
 
+### Cross-encoder reranking
+
+For an end-to-end run, use the learning-to-rank environment above and a new output directory. This command trains E5, generates hybrid candidates, trains the cross-encoder and writes the selected submission to `results_cross/cross/2022320030_final.csv`.
+
+```shell
+bash run_rerank.sh ./project_release ./results_cross 2022320030
+```
+
+To reuse the fine-tuned E5 checkpoint and vectors already in `results/ltr/`, run these three commands. Keep the same catalog, query order and split. The candidate arrays store positions in the catalog sorted by item ID.
+
+```shell
+python candidates.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+python rerank.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+python combine.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+The initial [MiniLM cross-encoder](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) uses the pinned revision in `rerank.py`. Its model card and the [Sentence Transformers training description](https://www.sbert.net/docs/pretrained-models/ce-msmarco.html) document MS MARCO passage ranking. Neither lists Amazon product data for fine-tuning. Both retrieval stages run the downloaded models directly. No review text is sent to an external model API.
+
+We mined the candidates on the local Radeon GPU with the saved E5 checkpoint and embeddings, Python 3.12, PyTorch 2.9.1+rocm7.2.1, NumPy 2.2.6, SciPy 1.15.3 and scikit-learn 1.7.2. Cross-encoder training and scoring used the same SageMaker L4 environment as E5 fine-tuning. The full script regenerates the arrays used by `combine.py`.
+
+For a CPU replay using saved scores, keep the official data in `project_release/` and put `candidates.npz`, `validation_logits.npy` and `test_logits.npy` together in `results/cross/`. If you have `cross_scores.zip`, extract it into `results/` to get this layout. Run the last command above. Using the original arrays, we recovered the same 19,858-row CSV (SHA-256 `628bc52009a19371a041b33ca2eb2e4ff552245640570ad5b165b63ff7d1bd1d`). Retraining on different hardware can change close rankings.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -79,6 +101,9 @@ Each epoch saves the current encoder to `results/ltr/checkpoint/`. Training star
 | E5 fine-tuned with in-batch negatives | 65.25% | 87.30% | — |
 | TF-IDF and fine-tuned E5 with equal weights | 61.80% | 83.70% | — |
 | 25% TF-IDF and 75% fine-tuned E5 | 66.85% | 86.95% | 0.67620 |
+| Fine-tuned cross-encoder alone on the hybrid top 100 | 49.25% | 81.30% | — |
+| Equal blend of hybrid and fine-tuned cross-encoder | 69.25% | 89.20% | — |
+| 30% TF-IDF, 45% fine-tuned E5, 25% fine-tuned cross-encoder | **70.05%** | **89.20%** | **0.70762** |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -91,6 +116,26 @@ We shuffle review order during training and limit each side to 192 tokens. We up
 The mean training loss was 0.3312, 0.1785 and 0.1602 over the three epochs. On the same 2,000 validation groups, the fine-tuned encoder retrieved 1,305 correct products in the top ten, up from 868 for the released E5. It also raised top-50 coverage from 1,313 to 1,746. The two runs used different GPU types.
 
 We repeated the blend experiment after training. With dense weights of 0, 0.25, 0.5, 0.75 and 1, Recall@10 was 45.10%, 54.00%, 61.80%, 66.85% and 65.25%. The 0.75 blend gained 120 hits and lost 88 relative to the fine-tuned encoder alone. We selected it for Recall@10, although the encoder alone found seven more correct products in the top 50. The blend placed 1,879 of the 2,000 correct products in the top 100.
+
+### Can a cross-encoder distinguish similar products?
+
+The fine-tuned hybrid retrieved 1,337 correct products in the top ten. Another 542 appeared at ranks 11 through 100. We followed Lecture 11, slides 11–15, and scored each of the first 100 products jointly with the reviews. The remaining 121 correct products were outside that candidate set. This limits validation Recall@10 to 93.95% even with perfect reranking.
+
+For each training group we scored the catalog with the 75% fine-tuned E5 blend, using the original review order for the query vector to reduce computation. We removed its labeled product and kept the 20 highest-scoring wrong products. Each training group compares its correct product with the first wrong product and two others sampled from the remaining 19. The cross-entropy loss over the four logits rewards a high score for the correct product. Training uses 16 groups per batch, AdamW, a peak learning rate of 0.00002, 6% linear warmup and linear decay over two epochs.
+
+The model reads the first 48 tokens from each review, followed by up to 141 product tokens. Three special tokens bring the maximum length to 384. This gives all five reviews space, but can discard specific details later in a review or product description. The mean loss fell from 1.2505 to 1.1132. Validation and test both use the original five-order hybrid candidates.
+
+For each query we rescale each method's scores within the 100 candidates by subtracting the minimum and dividing by the range. A 50/50 blend of the rescaled hybrid score and cross-encoder logit reached 69.25% Recall@10. Reducing the cross-encoder share to 35% reached 69.90%. We then let the lexical and dense weights vary separately. The best three-way blend used 30% TF-IDF, 45% E5 and 25% cross-encoder. It found 1,401 products, only three more than the two-way blend at 35%. These are comparisons on the same split used for model selection.
+
+| Score used within the same 100 candidates | Recall@10 | Recall@50 |
+|---|---:|---:|
+| 40% TF-IDF and 60% E5, rescaled within the shortlist | 66.60% | 87.00% |
+| 30% TF-IDF, 45% E5, 25% released cross-encoder | 65.50% | 86.65% |
+| 30% TF-IDF, 45% E5, 25% fine-tuned cross-encoder | 70.05% | 89.20% |
+
+The released cross-encoder ran on the Radeon GPU. We repeated validation with the fine-tuned checkpoint on that GPU to check the comparison. It also retrieved 1,401 correct products at ten and retrieved 1,783 at fifty, one fewer than the L4. The weights stayed fixed throughout this check. Increasing the inference limits from 48 to 64 tokens per review and from 141 to 189 product tokens reduced the top-ten count to 1,394. Reading the end of each review instead of the start gave 1,390. Averaging the two sets of logits gave 1,401 at twice the scoring cost. We kept the original limits and a single pass.
+
+Relative to the first-stage hybrid, the final blend recovered 101 products and lost 37. Of the recovered products, 71 started at ranks 11–20, 28 at ranks 21–50 and two at ranks 51–100. Among the 411 queries whose correct product fit within 141 tokens, hits rose from 268 to 285. For the other 1,589 queries, hits rose from 1,069 to 1,116. The gain was larger in percentage points for short product descriptions. Length may correlate with other differences between products, so this result alone cannot establish the effect of truncation.
 
 ### Do the two signals help each other?
 
@@ -133,5 +178,8 @@ On the fixed validation split, the baseline retrieved 418 of 2,000 correct produ
 | `validation_predictions.csv` | Validation query IDs, gold product IDs, gold rank if it is in the top 50, and the ten predicted IDs. An empty rank means the gold product was outside the first 50. |
 | `metrics.json` | Validation counts, scores and retrieval settings. BM25 also logs hashes of the inputs, split and submission. |
 | `products.npy`, `validation.npy`, `test.npy` | E5 vectors for later experiments. Products follow ascending item ID order. Queries follow the validation and test CSVs. |
+| `cross/candidates.npz` | Training negatives, the 100 candidate positions per validation or test query and their two retrieval scores. |
+| `cross/validation_logits.npy`, `cross/test_logits.npy` | Fine-tuned cross-encoder scores in the original candidate order. |
+| `cross/training.json`, `cross/checkpoint/` | Training settings, losses and the trained model. |
 
 Use a different output directory to compare two runs. Upload only the selected method's `2022320030_final.csv` to Kaggle and set the team name to the assigned User ID from the course roster.
