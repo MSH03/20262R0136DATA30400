@@ -15,12 +15,16 @@ FIELDS = ("title", "store", "features", "description")
 RANK_COLUMNS = [f"item_id_{i}" for i in range(1, 11)]
 
 
-def parse_args():
+def make_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--student-id", required=True)
-    return parser.parse_args()
+    return parser
+
+
+def parse_args():
+    return make_parser().parse_args()
 
 
 def set_seed():
@@ -54,6 +58,14 @@ def split_by_product(train, path):
                 validation.append(row)
             writer.writerow([row["query_id"], row["item_id"], split])
     return validation
+
+
+def training_split(rows, path):
+    validation = split_by_product(rows, path)
+    # 검증용 상품의 리뷰는 학습에서 뺌
+    val_ids = {row["item_id"] for row in validation}
+    training = [row for row in rows if row["item_id"] not in val_ids]
+    return training, validation
 
 
 def product_text(item):
