@@ -85,6 +85,41 @@ We mined the candidates on the local Radeon GPU with the saved E5 checkpoint and
 
 For a CPU replay using saved scores, keep the official data in `project_release/` and put `candidates.npz`, `validation_logits.npy` and `test_logits.npy` together in `results/cross/`. If you have `cross_scores.zip`, extract it into `results/` to get this layout. Run the last command above. Using the original arrays, we recovered the same 19,858-row CSV (SHA-256 `628bc52009a19371a041b33ca2eb2e4ff552245640570ad5b165b63ff7d1bd1d`). Retraining on different hardware can change close rankings.
 
+### Hard negatives for the E5 query encoder
+
+Run the full pipeline in a fresh directory with the same GPU environment as above.
+
+```shell
+bash run_hard.sh ./project_release ./results_hard 2022320030
+```
+
+If the fine-tuned E5 checkpoint, product vectors and cross-encoder results are already in `results/`, run just the last stage. It writes to `results/hard/` and leaves the previous submission in `results/cross/`.
+
+```shell
+python hard_negative.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+### Late interaction
+
+For a clean run with a new output directory, use `bash run_late.sh ./project_release ./results_late 2022320030`. The measured run used the local Radeon GPU. Storing the product token vectors alone takes about 9.2 GiB of GPU memory. To reuse the previous stages with `results/ltr/`, `results/cross/` and `results/hard/` already present, run the following command.
+
+```shell
+python late.py --data-dir ./project_release --output-dir ./results --student-id 2022320030
+```
+
+The new CSV, validation metrics, token matching scores and model are in `results/late/`. The script keeps the original 100 candidates per query. It computes new product token vectors once per run and reuses them for validation and test.
+
+### Category supervision and a store graph
+
+Use `bash run_aspect.sh ./project_release ./results_aspect 2022320030` to run the full pipeline from the release. The combined submission will be in `results_aspect/late_category/2022320030_final.csv`. If the previous stages are already in `results/`, run just these commands.
+
+```shell
+python hard_negative.py --data-dir ./project_release --output-dir ./results --student-id 2022320030 --category
+python late.py --data-dir ./project_release --output-dir ./results --student-id 2022320030 --category
+```
+
+The first command trains a separate query encoder and writes its vectors and a comparison submission to `results/aspect/`. The second reuses the saved MaxSim scores and writes the selected blend to `results/late_category/`. For the optional store graph comparison run `python relations.py --data-dir ./project_release --output-dir ./results --student-id 2022320030`. It writes validation hit counts to `results/relations/comparison.csv`.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -103,7 +138,16 @@ For a CPU replay using saved scores, keep the official data in `project_release/
 | 25% TF-IDF and 75% fine-tuned E5 | 66.85% | 86.95% | 0.67620 |
 | Fine-tuned cross-encoder alone on the hybrid top 100 | 49.25% | 81.30% | — |
 | Equal blend of hybrid and fine-tuned cross-encoder | 69.25% | 89.20% | — |
-| 30% TF-IDF, 45% fine-tuned E5, 25% fine-tuned cross-encoder | **70.05%** | **89.20%** | **0.70762** |
+| 30% TF-IDF, 45% fine-tuned E5, 25% fine-tuned cross-encoder | 70.05% | 89.20% | 0.70762 |
+| E5 query encoder after one additional epoch with hard negatives | 65.00% | 84.50% | — |
+| Hybrid with the updated query encoder | 69.90% | 87.70% | — |
+| Cross-encoder blend with both E5 query encoders | 70.50% | 89.70% | **0.71366** |
+| MaxSim on the existing E5 checkpoint within the top 100 | 60.15% | 85.00% | — |
+| MaxSim after token-level ranking training within the top 100 | 62.00% | 86.90% | — |
+| 85% previous blend and 15% trained MaxSim | 71.25% | 89.50% | — |
+| E5 with category supervision, dense retrieval alone | 68.30% | 87.30% | — |
+| Category supervision replacing the hard-negative encoder at its original weight | 70.25% | 89.80% | — |
+| Trained MaxSim with the category encoder at its selected weight | **71.65%** | 89.80% | — |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -136,6 +180,40 @@ For each query we rescale each method's scores within the 100 candidates by subt
 The released cross-encoder ran on the Radeon GPU. We repeated validation with the fine-tuned checkpoint on that GPU to check the comparison. It also retrieved 1,401 correct products at ten and retrieved 1,783 at fifty, one fewer than the L4. The weights stayed fixed throughout this check. Increasing the inference limits from 48 to 64 tokens per review and from 141 to 189 product tokens reduced the top-ten count to 1,394. Reading the end of each review instead of the start gave 1,390. Averaging the two sets of logits gave 1,401 at twice the scoring cost. We kept the original limits and a single pass.
 
 Relative to the first-stage hybrid, the final blend recovered 101 products and lost 37. Of the recovered products, 71 started at ranks 11–20, 28 at ranks 21–50 and two at ranks 51–100. Among the 411 queries whose correct product fit within 141 tokens, hits rose from 268 to 285. For the other 1,589 queries, hits rose from 1,069 to 1,116. The gain was larger in percentage points for short product descriptions. Length may correlate with other differences between products, so this result alone cannot establish the effect of truncation.
+
+### Does training on confusing products help retrieval?
+
+Lecture 10, slide 23 describes using other positives in the batch as negatives. We added the top 20 incorrect hybrid results for each training query. The product embeddings stayed fixed. Starting from the trained E5 checkpoint, we updated the query encoder for one epoch on the Radeon GPU with batches of 32, shuffled reviews, a 256-token limit and a temperature of 0.02. AdamW used a peak learning rate of 0.000005, 6% linear warmup and linear decay. The batch size and input length also changed, so this comparison cannot isolate the effect of negative selection.
+
+Dense top-ten hits fell from 1,305 to 1,300. With 25% TF-IDF and 75% dense scores, hits rose from 1,337 to 1,398, but top-100 coverage rose by only one product, from 1,879 to 1,880. We therefore reused the original 100 candidates and cross-encoder scores to compare the two query encoders within the same shortlist.
+
+We scaled each encoder's scores separately to [0, 1]. Within the 45% dense component, updated encoder shares of 0%, 25%, 50%, 75% and 100% gave 1,401, 1,410, 1,409, 1,401 and 1,393 top-ten hits. The 25% share recovered 27 products and lost 18. Public Kaggle Recall@10 increased from 0.70762 to 0.71366.
+
+### Can token matches recover details lost in a single vector?
+
+Following Lecture 11, slides 16–25, we encoded the reviews and products separately and retained one unit vector per token. For each review token we found its largest dot product with a product token, then summed these maxima (MaxSim). We used up to 40 tokens from each of the five reviews and 128 positions per product. Prefixes, special tokens and padding were excluded from the score.
+
+We started from the shared E5 checkpoint trained with in-batch negatives. One more epoch used batches of 16 pairs, with one additional hard negative for each query sampled from its top 20 errors. For the training loss we divided MaxSim by the number of review tokens, then applied cross-entropy with temperature 0.02. We used AdamW with a peak learning rate of 0.00001, 6% warmup and linear decay. Standalone top-ten hits within the same shortlist rose from 1,203 to 1,240.
+
+We scaled the new MaxSim scores to [0, 1] within each shortlist. Weights of 0%, 5%, 10%, 15%, 20%, 25%, 30%, 40%, 50%, 75% and 100% gave 1,410, 1,422, 1,424, 1,425, 1,422, 1,421, 1,424, 1,404, 1,384, 1,333 and 1,240 top-ten hits. At 15%, 33 correct products entered the top ten and 18 left. Hits at 50 fell by four. The choice of 15% reflects the course metric, with only a one-hit advantage over 10% and 30% on the tuning split.
+
+### Can category supervision improve product matching?
+
+Lecture 11, slides 26–38, motivated a second training objective. We summed the fixed product embeddings for each of the 500 category paths in the 18,000 training pairs and normalized each sum to unit length. These vectors served as a fixed classifier. We added half the category cross-entropy to the original hard-negative ranking loss, using temperature 0.02 for both objectives. Category labels for held-out reviews were used only to measure classification accuracy. At test time the encoder needs only the five reviews.
+
+| Query encoder | Correct category out of 2,000 | Dense hits at 10 | Dense hits at 50 |
+|---|---:|---:|---:|
+| Original in-batch training | 1,428 | 1,305 | 1,746 |
+| Additional ranking loss with hard negatives | 800 | 1,300 | 1,690 |
+| Same additional training with category loss | 1,422 | 1,366 | 1,746 |
+
+Changing only the query model in the MaxSim blend increased top-ten hits from 1,425 to 1,426 at the original 25% share of the dense component. We then varied the category encoder's share of that component. At 0%, 25%, 50%, 75% and 100%, hits were 1,418, 1,426, 1,427, 1,433 and 1,424. At 75%, we gained 33 and lost 25 relative to the preceding MaxSim blend. The selected formula is 15% MaxSim plus 85% of a mixture of 30% TF-IDF, 45% dense scores and 25% cross-encoder. Within that 45%, original E5 contributes 25% and category-supervised E5 contributes 75%. The eight-hit gain includes weight selection on the same validation split.
+
+### Does a shared store help identify the right product?
+
+As a first test of the relation methods in Lectures 12–15, we linked each product to its listed store after trimming whitespace and folding case. Of the 50,000 products, 33,418 shared a store with at least one other product. We compared a two-step random walk from product to store to product (the store mean) with a similarity-weighted mean over the other products in the store. The second variant used a softmax over cosine similarities with temperature 0.05. Both used fixed embeddings and kept the product's own vector for missing or singleton stores.
+
+We mixed each product vector with its neighbor mean, renormalized it and measured the change in query similarity on the same 100 candidates. We applied only that change, scaled by the dense component's weight, to the previous ranking. At neighbor shares of 0%, 10%, 25%, 50% and 100%, the store mean gave 1,433, 1,433, 1,407, 1,374 and 1,290 hits. The weighted mean gave 1,433, 1,434, 1,418, 1,366 and 1,262. The best variant gained 22 hits but lost 21. We kept the simpler category blend. The store experiment tested fixed aggregation, leaving learned graph layers for future work.
 
 ### Do the two signals help each other?
 
