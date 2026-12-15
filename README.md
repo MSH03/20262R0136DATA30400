@@ -120,6 +120,8 @@ python late.py --data-dir ./project_release --output-dir ./results --student-id 
 
 The first command trains a separate query encoder and writes its vectors and a comparison submission to `results/aspect/`. The second reuses the saved MaxSim scores and writes the selected blend to `results/late_category/`. For the optional store graph comparison run `python relations.py --data-dir ./project_release --output-dir ./results --student-id 2022320030`. It writes validation hit counts to `results/relations/comparison.csv`.
 
+For the learned store models, run `python graph.py --data-dir ./project_release --output-dir ./results --student-id 2022320030` after the category experiment. The script trains three small CPU models and saves their validation predictions and hit counts in `results/graph/`. The measured CPU run used Python 3.14.2, PyTorch 2.15.0 and NumPy 2.4.0 with four PyTorch threads. Keep the encoder packages installed for the shared scoring code. To reproduce both store comparisons from scratch, use `bash run_graph.sh ./project_release ./results_graph 2022320030`.
+
 ## Experiments
 
 | Method | Local Recall@10 | Local Recall@50 | Kaggle public Recall@10 |
@@ -141,13 +143,16 @@ The first command trains a separate query encoder and writes its vectors and a c
 | 30% TF-IDF, 45% fine-tuned E5, 25% fine-tuned cross-encoder | 70.05% | 89.20% | 0.70762 |
 | E5 query encoder after one additional epoch with hard negatives | 65.00% | 84.50% | — |
 | Hybrid with the updated query encoder | 69.90% | 87.70% | — |
-| Cross-encoder blend with both E5 query encoders | 70.50% | 89.70% | **0.71366** |
+| Cross-encoder blend with both E5 query encoders | 70.50% | 89.70% | 0.71366 |
 | MaxSim on the existing E5 checkpoint within the top 100 | 60.15% | 85.00% | — |
 | MaxSim after token-level ranking training within the top 100 | 62.00% | 86.90% | — |
 | 85% previous blend and 15% trained MaxSim | 71.25% | 89.50% | — |
 | E5 with category supervision, dense retrieval alone | 68.30% | 87.30% | — |
 | Category supervision replacing the hard-negative encoder at its original weight | 70.25% | 89.80% | — |
-| Trained MaxSim with the category encoder at its selected weight | **71.65%** | 89.80% | — |
+| Trained MaxSim with the category encoder at its selected weight | 71.65% | 89.80% | **0.72454** |
+| Category and MaxSim blend with 5% independent MLP | 71.55% | 89.75% | — |
+| Category and MaxSim blend with 5% store GCN | 71.65% | 89.75% | — |
+| Category and MaxSim blend with 5% store attention | 71.30% | 89.80% | — |
 
 Weighted TF-IDF improved public Kaggle Recall@10 by 25.35 percentage points over BM25. Adding E5 to weighted TF-IDF gained another 8.55 percentage points. All local results use the same 2,000 validation queries and 50,000 candidate products. We used this split to choose the TF-IDF settings, review order and blend weight. A dash means no public score has been recorded.
 
@@ -209,11 +214,27 @@ Lecture 11, slides 26–38, motivated a second training objective. We summed the
 
 Changing only the query model in the MaxSim blend increased top-ten hits from 1,425 to 1,426 at the original 25% share of the dense component. We then varied the category encoder's share of that component. At 0%, 25%, 50%, 75% and 100%, hits were 1,418, 1,426, 1,427, 1,433 and 1,424. At 75%, we gained 33 and lost 25 relative to the preceding MaxSim blend. The selected formula is 15% MaxSim plus 85% of a mixture of 30% TF-IDF, 45% dense scores and 25% cross-encoder. Within that 45%, original E5 contributes 25% and category-supervised E5 contributes 75%. The eight-hit gain includes weight selection on the same validation split.
 
+The combined submission scored 0.72454 on the public leaderboard, up from 0.71366 for the hard-negative blend. This comparison includes MaxSim, category training and the weight change. The uploaded CSV has SHA-256 `25e9fbbc6ca72ef29206b9bca0c821c47399822c868e9fba89d5c76e8e0dfcf5`.
+
 ### Does a shared store help identify the right product?
 
 As a first test of the relation methods in Lectures 12–15, we linked each product to its listed store after trimming whitespace and folding case. Of the 50,000 products, 33,418 shared a store with at least one other product. We compared a two-step random walk from product to store to product (the store mean) with a similarity-weighted mean over the other products in the store. The second variant used a softmax over cosine similarities with temperature 0.05. Both used fixed embeddings and kept the product's own vector for missing or singleton stores.
 
-We mixed each product vector with its neighbor mean, renormalized it and measured the change in query similarity on the same 100 candidates. We applied only that change, scaled by the dense component's weight, to the previous ranking. At neighbor shares of 0%, 10%, 25%, 50% and 100%, the store mean gave 1,433, 1,433, 1,407, 1,374 and 1,290 hits. The weighted mean gave 1,433, 1,434, 1,418, 1,366 and 1,262. The best variant gained 22 hits but lost 21. We kept the simpler category blend. The store experiment tested fixed aggregation, leaving learned graph layers for future work.
+We mixed each product vector with its neighbor mean, renormalized it and measured the change in query similarity on the same 100 candidates. We applied only that change, scaled by the dense component's weight, to the previous ranking. At neighbor shares of 0%, 10%, 25%, 50% and 100%, the store mean gave 1,433, 1,433, 1,407, 1,374 and 1,290 hits. The weighted mean gave 1,433, 1,434, 1,418, 1,366 and 1,262. The best variant gained 22 hits but lost 21. We kept the simpler category blend.
+
+### Can a learned layer use store information more effectively?
+
+We built one graph per query. Each candidate is a node. Candidates from the same nonempty store are neighbors, and each candidate also sees itself. We compared an independent MLP, a mean aggregation layer (Lecture 13, slides 32–39) and a layer with learned dot-product attention (Lecture 14, slides 13–17). All three preserve the original hidden vector through a residual connection.
+
+Each product has 25 query-dependent features. We compare the five reviews to the title, store, features, description and within-field word pairs. For each group we measure log vocabulary size, match count, summed IDF, highest IDF and extra IDF from matches across distinct reviews. We apply log1p and standardize using training statistics. For each of the 18,000 training queries the correct item competes with its 20 hard negatives. Training uses cross-entropy, 32 hidden units, AdamW at 0.003, batches of 128 and six epochs. Candidate position and product ID are excluded from the features.
+
+| Top-ten hits out of 2,000 | Alone | 5% of total score | Replace five percentage points of TF-IDF |
+|---|---:|---:|---:|
+| Independent MLP | 1,025 | 1,431 | 1,425 |
+| GCN | 1,028 | 1,433 | 1,427 |
+| Graph attention | 1,016 | 1,426 | 1,430 |
+
+All variants rerank the same 100 candidates. Only 805 of the 1,879 retrieved correct products had another candidate from the same named store. The 5% GCN blend gained 14 hits and lost 14. A store can identify a family of products while leaving several similar variants hard to distinguish. The change from 21 nodes in training to 100 at evaluation also changes the neighborhood sizes. We retained the previous ranking for the next experiment.
 
 ### Do the two signals help each other?
 
