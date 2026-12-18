@@ -11,14 +11,14 @@ import evidence
 import utils
 
 
-def old_ranking(root, rows, item_ids):
+def old_ranking(root, rows, item_ids, split="validation"):
     # 이전 방법에서 상위 20개를 다시 정렬한 뒤 100위까지 가져옴
     products = np.load(root / "ltr/dense/products.npy")
     rankings, _ = evidence.shortlist(root, products)
-    old = np.load(root / "cross/validation_logits.npy")
-    new = np.load(root / "evidence/validation_passages.npy")
-    fields = np.load(root / "evidence/validation_fields.npy")
-    ranked = evidence.rank(rows, item_ids, rankings["validation"], old, new, fields, 100)
+    old = np.load(root / "cross" / f"{split}_logits.npy")
+    new = np.load(root / "evidence" / f"{split}_passages.npy")
+    fields = np.load(root / "evidence" / f"{split}_fields.npy")
+    ranked = evidence.rank(rows, item_ids, rankings[split], old, new, fields, 100)
     return [items for row, items in ranked]
 
 
